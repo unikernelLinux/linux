@@ -128,7 +128,7 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
 #ifdef CONFIG_IO_URING
 	.io_uring	= NULL,
 #endif
-#ifdef CONFIG_UPCALLS
+#ifdef CONFIG_KAIROS
 	.worker_context	= NULL,
 #endif
 	.signal		= &init_signals,

@@ -3,28 +3,28 @@
 # io_uring configuration
 #
 
-config UPCALLS
-	bool "Enable Upcall Support"
+config KAIROS
+	bool "Enable Kairos Support"
 	default y
 	help
-	  Support for the upcall event handler.
+	  Support for the kairos event handler.
 
-config UPCALLS_STATS
-	bool "Upcall placement and latency statistics"
-	depends on UPCALLS
+config KAIROS_STATS
+	bool "Kairos placement and latency statistics"
+	depends on KAIROS
 	default n
 	help
 	  Track per-manager event placement counters and a kernel-time
-	  histogram for upcall_submit(), exposed under debugfs. Adds
+	  histogram for kairos_submit(), exposed under debugfs. Adds
 	  per-event overhead on the submission hot path; leave disabled
 	  unless actively profiling placement.
 
-config UPCALLS_ANCHOR_STATS
-	bool "Upcall per-anchor state dump"
-	depends on UPCALLS_STATS
+config KAIROS_ANCHOR_STATS
+	bool "Kairos per-anchor state dump"
+	depends on KAIROS_STATS
 	default n
 	help
-	  Expose /sys/kernel/debug/upcall/anchors, listing every live
+	  Expose /sys/kernel/debug/kairos/anchors, listing every live
 	  (fd,type) subscription and its state (ARMED/QUEUED/IDLE/DEAD).
 	  Diagnostic only: reading it walks every manager's anchor hash
 	  with IRQs disabled. Leave disabled unless debugging stranded

@@ -839,7 +839,7 @@ struct task_struct {
 	struct alloc_tag		*alloc_tag;
 #endif
 
-#ifdef CONFIG_UPCALLS
+#ifdef CONFIG_KAIROS
 	struct worker_context		*worker_context;
 #endif
 
