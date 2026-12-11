@@ -33,4 +33,4 @@ source "Documentation/Kconfig"
 
 source "io_uring/Kconfig"
 
-source "kairos/Kconfig"
+source "dugnad/Kconfig"

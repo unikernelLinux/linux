@@ -949,7 +949,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #ifdef CONFIG_X86_BUS_LOCK_DETECT
 	tsk->reported_split_lock = 0;
 #endif
-#ifdef CONFIG_KAIROS
+#ifdef CONFIG_DUGNAD
 	tsk->worker_context = NULL;
 #endif
 
@@ -2093,7 +2093,7 @@ __latent_entropy struct task_struct *copy_process(
 	posix_cputimers_init(&p->posix_cputimers);
 	tick_dep_init_task(p);
 
-#ifdef CONFIG_KAIROS
+#ifdef CONFIG_DUGNAD
 	p->worker_context = NULL;
 #endif
 

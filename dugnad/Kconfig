@@ -3,28 +3,28 @@
 # io_uring configuration
 #
 
-config KAIROS
-	bool "Enable Kairos Support"
+config DUGNAD
+	bool "Enable Dugnad Support"
 	default y
 	help
-	  Support for the kairos event handler.
+	  Support for the dugnad event handler.
 
-config KAIROS_STATS
-	bool "Kairos placement and latency statistics"
-	depends on KAIROS
+config DUGNAD_STATS
+	bool "Dugnad placement and latency statistics"
+	depends on DUGNAD
 	default n
 	help
 	  Track per-manager event placement counters and a kernel-time
-	  histogram for kairos_submit(), exposed under debugfs. Adds
+	  histogram for dugnad_submit(), exposed under debugfs. Adds
 	  per-event overhead on the submission hot path; leave disabled
 	  unless actively profiling placement.
 
-config KAIROS_ANCHOR_STATS
-	bool "Kairos per-anchor state dump"
-	depends on KAIROS_STATS
+config DUGNAD_ANCHOR_STATS
+	bool "Dugnad per-anchor state dump"
+	depends on DUGNAD_STATS
 	default n
 	help
-	  Expose /sys/kernel/debug/kairos/anchors, listing every live
+	  Expose /sys/kernel/debug/dugnad/anchors, listing every live
 	  (fd,type) subscription and its state (ARMED/QUEUED/IDLE/DEAD).
 	  Diagnostic only: reading it walks every manager's anchor hash
 	  with IRQs disabled. Leave disabled unless debugging stranded

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Kairos event handler implementation
+ * Dugnad event handler implementation
  */
 
 #include <linux/init.h>
@@ -29,7 +29,7 @@
 #include <linux/percpu.h>
 #include <linux/cpumask.h>
 #include <linux/anon_inodes.h>
-#include <linux/kairos.h>
+#include <linux/dugnad.h>
 #include <linux/socket.h>
 #include <net/busy_poll.h>
 #include <net/sock.h>
@@ -52,7 +52,7 @@ struct event_channel {
 	size_t			event_count;
 	uint32_t		cpu;
 	/* napi_id of the RX ring that last delivered to this channel; the
-	 * pre-sleep busy-poll target in do_kairos_submit() (0 == none seen yet). */
+	 * pre-sleep busy-poll target in do_dugnad_submit() (0 == none seen yet). */
 	uint32_t		napi_id;
 	uint8_t			pad[8];
 };
@@ -91,15 +91,15 @@ enum fd_io_kind {
 	FD_IO_SOCK_OTHER,	/* socket, but not TCP/UDP -- via sk->sk_prot */
 };
 
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 /*
  * Pull-model runtime stats, per manager per cpu: this_cpu_inc on the hot path
  * (no cross-cpu bouncing), summed/printed only at debugfs read. dwell[] is the
  * completion-dwell histogram -- claim (ARMED->QUEUED) to in-kernel delivery
  * (QUEUED->IDLE) -- in log2(ns) buckets.
  */
-#define KAIROS_DWELL_BUCKETS 40
-struct kairos_stats {
+#define DUGNAD_DWELL_BUCKETS 40
+struct dugnad_stats {
 	u64	hunts_attempted;	/* hunt_claim() calls (own channel empty) */
 	u64	hunts_succeeded;	/* hunts that moved a sibling batch */
 	u64	stolen_events;		/* anchors pulled across cpus by hunts */
@@ -112,8 +112,8 @@ struct kairos_stats {
 	u64	local_arrivals;		/* local post_event()s on this cpu (monotonic) */
 	u64	jitter_steals;		/* steals during which own channel got a local arrival */
 	u64	idle_steals;		/* steals during which own channel stayed empty */
-	u64	dwell[KAIROS_DWELL_BUCKETS];	/* claim->delivery, log2(ns) */
-	u64	sleep[KAIROS_DWELL_BUCKETS];	/* worker parked interval, log2(ns) */
+	u64	dwell[DUGNAD_DWELL_BUCKETS];	/* claim->delivery, log2(ns) */
+	u64	sleep[DUGNAD_DWELL_BUCKETS];	/* worker parked interval, log2(ns) */
 };
 #endif
 
@@ -138,19 +138,19 @@ struct event_manager {
 	/* Per-domain hint: domain_hint[domain_id] is the set of CPUs in that
 	 * domain whose channel currently holds claimable work. Idle workers read
 	 * it to find a batch to steal (Stage 3); maintained via atomic bitops as
-	 * channels transition empty<->non-empty. Sized kairos_nr_domains. */
+	 * channels transition empty<->non-empty. Sized dugnad_nr_domains. */
 	struct cpumask		*domain_hint;
-#ifdef CONFIG_KAIROS_STATS
-	struct kairos_stats __percpu *stats;
-	struct dentry		*dbg;	/* /sys/kernel/debug/kairos/managers/<id> */
+#ifdef CONFIG_DUGNAD_STATS
+	struct dugnad_stats __percpu *stats;
+	struct dentry		*dbg;	/* /sys/kernel/debug/dugnad/managers/<id> */
 #endif
 };
 
 /*
- * Stat helpers: no-op stubs when CONFIG_KAIROS_STATS is off, so call sites
+ * Stat helpers: no-op stubs when CONFIG_DUGNAD_STATS is off, so call sites
  * never need an #ifdef. All use this_cpu_* (preempt-safe, local cpu only).
  */
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 static inline void stat_hunt_attempt(struct event_manager *mgr)
 { this_cpu_inc(mgr->stats->hunts_attempted); }
 static inline void stat_hunt_success(struct event_manager *mgr, unsigned int n)
@@ -183,13 +183,13 @@ static inline void stat_sleep_hist(struct event_manager *mgr, u64 ns)
 {
 	int b = ns ? ilog2(ns) : 0;
 
-	if (b >= KAIROS_DWELL_BUCKETS)
-		b = KAIROS_DWELL_BUCKETS - 1;
+	if (b >= DUGNAD_DWELL_BUCKETS)
+		b = DUGNAD_DWELL_BUCKETS - 1;
 	this_cpu_inc(mgr->stats->sleep[b]);
 }
-static inline bool kairos_stats_alloc(struct event_manager *mgr)
-{ mgr->stats = alloc_percpu(struct kairos_stats); return mgr->stats != NULL; }
-static inline void kairos_stats_free(struct event_manager *mgr)
+static inline bool dugnad_stats_alloc(struct event_manager *mgr)
+{ mgr->stats = alloc_percpu(struct dugnad_stats); return mgr->stats != NULL; }
+static inline void dugnad_stats_free(struct event_manager *mgr)
 { free_percpu(mgr->stats); }
 #else
 static inline void stat_hunt_attempt(struct event_manager *mgr) { }
@@ -203,8 +203,8 @@ static inline void stat_local_arrival(struct event_manager *mgr) { }
 static inline u64 stat_local_arrivals_read(struct event_manager *mgr) { return 0; }
 static inline void stat_steal_class(struct event_manager *mgr, u64 snapshot) { }
 static inline void stat_sleep_hist(struct event_manager *mgr, u64 ns) { }
-static inline bool kairos_stats_alloc(struct event_manager *mgr) { return true; }
-static inline void kairos_stats_free(struct event_manager *mgr) { }
+static inline bool dugnad_stats_alloc(struct event_manager *mgr) { return true; }
+static inline void dugnad_stats_free(struct event_manager *mgr) { }
 #endif
 
 /*
@@ -214,36 +214,36 @@ static inline void kairos_stats_free(struct event_manager *mgr) { }
  * genuine cross-app steal and free_manager() teardown, which serialise
  * against each other.
  */
-struct kairos_core_pool {
+struct dugnad_core_pool {
 	spinlock_t		lock;
 	struct event_manager	*owner[NR_CPUS];
 	struct cpumask		free_mask;	/* tier 1: never-owned / returned on exit */
 	struct cpumask		stealable_mask;	/* tier 2: owned but worker parked idle */
 };
 
-static struct kairos_core_pool core_pool;
+static struct dugnad_core_pool core_pool;
 
 /* Monotonic id source + debugfs handle for observability. */
-static  atomic_t kairos_mgr_ids = ATOMIC_INIT(0);
-static struct dentry *kairos_debugfs_dir;
-#ifdef CONFIG_KAIROS_STATS
-static struct dentry *kairos_mgr_dbg_dir;	/* .../kairos/managers */
+static  atomic_t dugnad_mgr_ids = ATOMIC_INIT(0);
+static struct dentry *dugnad_debugfs_dir;
+#ifdef CONFIG_DUGNAD_STATS
+static struct dentry *dugnad_mgr_dbg_dir;	/* .../dugnad/managers */
 
-/* Histogram of whole-syscall kairos_submit() time, log2(ns), summed at read. */
-#define KAIROS_SUBMIT_BUCKETS 40
-static u64 kairos_submit_hist[NR_CPUS][KAIROS_SUBMIT_BUCKETS];
+/* Histogram of whole-syscall dugnad_submit() time, log2(ns), summed at read. */
+#define DUGNAD_SUBMIT_BUCKETS 40
+static u64 dugnad_submit_hist[NR_CPUS][DUGNAD_SUBMIT_BUCKETS];
 
-static void kairos_submit_record(u64 delta)
+static void dugnad_submit_record(u64 delta)
 {
 	int cpu, b = delta ? ilog2(delta) : 0;
 
-	if (b >= KAIROS_SUBMIT_BUCKETS)
-		b = KAIROS_SUBMIT_BUCKETS - 1;
+	if (b >= DUGNAD_SUBMIT_BUCKETS)
+		b = DUGNAD_SUBMIT_BUCKETS - 1;
 	cpu = get_cpu();
-	kairos_submit_hist[cpu][b]++;
+	dugnad_submit_hist[cpu][b]++;
 	put_cpu();
 }
-/* kairos_submit_time_start/end are defined after struct worker_context, since
+/* dugnad_submit_time_start/end are defined after struct worker_context, since
  * they read the per-worker slept-time accumulator to exclude sleep. */
 #endif
 
@@ -273,7 +273,7 @@ enum anchor_trace_ev {
 	ANCHOR_TR_REARM_OK,	/* attach_poll re-arm published ARMED */
 };
 
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 #define ANCHOR_TRACE_SZ 16
 struct anchor_trace_entry {
 	u64	ts;
@@ -301,12 +301,12 @@ enum anchor_state {
 
 /* Per-manager (fd,type) -> live anchor registry. Lookup (each re-arm) is RCU;
  * anchor_lock serialises insert and removal only. */
-#define KAIROS_ANCHOR_HASH_BITS	10
-#define KAIROS_ANCHOR_HASH_SZ	(1u << KAIROS_ANCHOR_HASH_BITS)
+#define DUGNAD_ANCHOR_HASH_BITS	10
+#define DUGNAD_ANCHOR_HASH_SZ	(1u << DUGNAD_ANCHOR_HASH_BITS)
 
 struct event_anchor {
 	struct list_head	anchor;
-	struct kairos_event		event;
+	struct dugnad_event		event;
 	struct event_manager	*mgr;
 	struct file		*file;	/* own fget; resolved at build, fput at release */
 	struct sock		*sk;	/* from file; NULL if non-socket */
@@ -320,7 +320,7 @@ struct event_anchor {
 	wait_queue_head_t	*whead;
 	poll_table		pt;
 	__poll_t		events;
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 	struct anchor_trace_entry trace[ANCHOR_TRACE_SZ];
 	atomic_t		trace_idx;
 	u64			claim_ns;	/* ktime at ARMED->QUEUED, for dwell */
@@ -329,12 +329,12 @@ struct event_anchor {
 
 /*
  * Record one lifecycle event into anchor's own ring. Real body only exists
- * when CONFIG_KAIROS_STATS is enabled; call sites never need an #ifdef.
+ * when CONFIG_DUGNAD_STATS is enabled; call sites never need an #ifdef.
  * trace_idx is left unzeroed across anchor slab reuse -- the ring is
  * read as "last N events for whatever this anchor is now", not a log scoped
  * to one subscription, so stale entries just age out as the anchor is reused.
  */
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 static inline void anchor_trace(struct event_anchor *anchor, int ev)
 {
 	unsigned int idx = (unsigned int)atomic_inc_return(&anchor->trace_idx) - 1;
@@ -348,7 +348,7 @@ static inline void anchor_trace(struct event_anchor *anchor, int ev)
 static inline void anchor_trace(struct event_anchor *anchor, int ev) { }
 #endif
 
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 static inline void anchor_mark_claim(struct event_anchor *anchor)
 { anchor->claim_ns = ktime_get_mono_fast_ns(); }
 /* Completion dwell: claim (ARMED->QUEUED) -> now (in-kernel delivery), bucketed
@@ -358,8 +358,8 @@ static inline void stat_dwell(struct event_manager *mgr, struct event_anchor *an
 	u64 d = ktime_get_mono_fast_ns() - anchor->claim_ns;
 	int b = d ? ilog2(d) : 0;
 
-	if (b >= KAIROS_DWELL_BUCKETS)
-		b = KAIROS_DWELL_BUCKETS - 1;
+	if (b >= DUGNAD_DWELL_BUCKETS)
+		b = DUGNAD_DWELL_BUCKETS - 1;
 	this_cpu_inc(mgr->stats->dwell[b]);
 }
 #else
@@ -377,8 +377,8 @@ struct worker_context {
 	struct list_head	buffers;
 	struct list_head	anchor;
 	uint64_t		spurious_count;
-#ifdef CONFIG_KAIROS_STATS
-	u64			slept_ns;	/* sleep accumulated this kairos_submit() */
+#ifdef CONFIG_DUGNAD_STATS
+	u64			slept_ns;	/* sleep accumulated this dugnad_submit() */
 #endif
 };
 
@@ -388,35 +388,35 @@ struct worker_context {
  * it from the whole-syscall delta so the histogram reflects active work only.
  * Per-worker (not per-cpu) because co-tenant apps' workers can share a cpu.
  */
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 static inline u64 sleep_clock(void)
 { return ktime_get_mono_fast_ns(); }
 
 static inline void submit_sleep_add(u64 ns)
 { if (current->worker_context) current->worker_context->slept_ns += ns; }
 
-static inline u64 kairos_submit_time_start(void)
+static inline u64 dugnad_submit_time_start(void)
 {
 	if (current->worker_context)
 		current->worker_context->slept_ns = 0;
 	return ktime_get_mono_fast_ns();
 }
 
-static inline void kairos_submit_time_end(u64 t0)
+static inline void dugnad_submit_time_end(u64 t0)
 {
 	u64 total = ktime_get_mono_fast_ns() - t0;
 	u64 slept = current->worker_context ? current->worker_context->slept_ns : 0;
 
-	kairos_submit_record(total > slept ? total - slept : 0);
+	dugnad_submit_record(total > slept ? total - slept : 0);
 }
 #else
 static inline u64 sleep_clock(void) { return 0; }
 static inline void submit_sleep_add(u64 ns) { }
-static inline u64 kairos_submit_time_start(void) { return 0; }
-static inline void kairos_submit_time_end(u64 t0) { }
+static inline u64 dugnad_submit_time_start(void) { return 0; }
+static inline void dugnad_submit_time_end(u64 t0) { }
 #endif
 
-/* kairos_event cache */
+/* dugnad_event cache */
 static struct kmem_cache *event_cache __read_mostly;
 
 /* Anchor cache */
@@ -446,14 +446,14 @@ static struct kmem_cache *buffer_cache __read_mostly;
 static void free_manager_kref(struct kref *kref);
 
 /* anchor->refs release callback: recycle to the per-CPU pool. Only ever called
- * from task context (drain, KAIROS_CLOSE, teardown), never from the softirq
+ * from task context (drain, DUGNAD_CLOSE, teardown), never from the softirq
  * post_event() path. */
 static void anchor_release(struct kref *kref);
 
 /* Per-manager stats debugfs; defined with the debugfs section. Called
- * unconditionally -- no-op stubs when CONFIG_KAIROS_STATS is off. */
-static void kairos_mgr_debugfs_add(struct event_manager *mgr);
-static void kairos_mgr_debugfs_del(struct event_manager *mgr);
+ * unconditionally -- no-op stubs when CONFIG_DUGNAD_STATS is off. */
+static void dugnad_mgr_debugfs_add(struct event_manager *mgr);
+static void dugnad_mgr_debugfs_del(struct event_manager *mgr);
 
 static inline void put_mgr(struct event_manager *mgr)
 {
@@ -477,7 +477,7 @@ static inline struct worker_context *get_local_worker(struct event_manager *mgr)
  * report each CPU as its own singleton domain, which would otherwise make
  * spreading/elastic claim silently unable to find a sibling.
  */
-static const struct cpumask *kairos_domain_mask(int cpu)
+static const struct cpumask *dugnad_domain_mask(int cpu)
 {
 	const struct cpumask *m = cpu_llc_shared_mask(cpu);
 
@@ -493,39 +493,39 @@ static const struct cpumask *kairos_domain_mask(int cpu)
  * cpu -> compact domain id, built once from topology. Done lazily at first
  * create_manager() rather than at __initcall time, because the LLC masks are
  * only fully populated once SMP topology is up; building too early would make
- * kairos_domain_mask() report singletons and scatter every CPU into its own
+ * dugnad_domain_mask() report singletons and scatter every CPU into its own
  * domain.
  */
-static int kairos_cpu_domain[NR_CPUS] __read_mostly;
-static int kairos_nr_domains __read_mostly;
-static bool kairos_domains_ready __read_mostly;
+static int dugnad_cpu_domain[NR_CPUS] __read_mostly;
+static int dugnad_nr_domains __read_mostly;
+static bool dugnad_domains_ready __read_mostly;
 
-/* Build kairos_cpu_domain[]/kairos_nr_domains. Caller holds core_pool.lock. */
-static void kairos_build_domains(void)
+/* Build dugnad_cpu_domain[]/dugnad_nr_domains. Caller holds core_pool.lock. */
+static void dugnad_build_domains(void)
 {
 	int cpu, id = 0;
 
-	if (kairos_domains_ready)
+	if (dugnad_domains_ready)
 		return;
 	for (cpu = 0; cpu < NR_CPUS; cpu++)
-		kairos_cpu_domain[cpu] = -1;
+		dugnad_cpu_domain[cpu] = -1;
 	for_each_online_cpu(cpu) {
 		int c;
 
-		if (kairos_cpu_domain[cpu] != -1)
+		if (dugnad_cpu_domain[cpu] != -1)
 			continue;	/* already folded into an earlier domain */
-		for_each_cpu(c, kairos_domain_mask(cpu))
-			kairos_cpu_domain[c] = id;
+		for_each_cpu(c, dugnad_domain_mask(cpu))
+			dugnad_cpu_domain[c] = id;
 		id++;
 	}
-	kairos_nr_domains = id;
+	dugnad_nr_domains = id;
 	smp_wmb();		/* publish the map before the ready flag */
-	kairos_domains_ready = true;
+	dugnad_domains_ready = true;
 }
 
 static inline int domain_of(int cpu)
 {
-	return kairos_cpu_domain[cpu];
+	return dugnad_cpu_domain[cpu];
 }
 
 /*
@@ -596,7 +596,7 @@ static int acquire_core(struct event_manager *mgr, const struct cpumask *domain)
  */
 static void claim_guaranteed_core(struct event_manager *mgr, int cpu)
 {
-	const struct cpumask *domain = kairos_domain_mask(cpu);
+	const struct cpumask *domain = dugnad_domain_mask(cpu);
 	int c;
 
 	if (cpumask_test_and_set_cpu(cpumask_first(domain), &mgr->guaranteed_electing))
@@ -611,7 +611,7 @@ static void claim_guaranteed_core(struct event_manager *mgr, int cpu)
 		 * provisioning; warn once if it does. */
 		if (c >= 0) {
 			stat_backstop(mgr);
-			pr_warn_once("kairos: mgr %d claimed a guaranteed core via the machine-wide backstop (cpu %d's domain was exhausted)\n",
+			pr_warn_once("dugnad: mgr %d claimed a guaranteed core via the machine-wide backstop (cpu %d's domain was exhausted)\n",
 				     mgr->id, cpu);
 		}
 	}
@@ -658,7 +658,7 @@ static bool wake_owned_worker(struct event_manager *mgr, int cpu)
 }
 
 /* Runs with IRQs disabled (placement context). */
-static void kairos_scale_up(struct event_manager *mgr, int cpu)
+static void dugnad_scale_up(struct event_manager *mgr, int cpu)
 {
 	int claimed;
 
@@ -667,7 +667,7 @@ static void kairos_scale_up(struct event_manager *mgr, int cpu)
 		stat_scale_up(mgr, false);
 		return;
 	}
-	claimed = acquire_core(mgr, kairos_domain_mask(cpu));
+	claimed = acquire_core(mgr, dugnad_domain_mask(cpu));
 	stat_scale_up(mgr, claimed >= 0);
 	if (claimed >= 0)
 		wake_owned_worker(mgr, claimed);
@@ -863,7 +863,7 @@ static void post_event(struct event_anchor *anchor)
 
 	spin_lock(&target->event_lock);
 	/* Queued ref: held while on the channel list and across the drain; the
-	 * worker drops it. Keeps the anchor alive against a concurrent KAIROS_CLOSE
+	 * worker drops it. Keeps the anchor alive against a concurrent DUGNAD_CLOSE
 	 * that drops the subscription ref. */
 	kref_get(&anchor->refs);
 	if (!channel_has_work(target))
@@ -883,7 +883,7 @@ static void post_event(struct event_anchor *anchor)
 		stat_local_wake(mgr);
 	if (sealed) {
 		stat_seal(mgr);
-		kairos_scale_up(mgr, my_cpu);
+		dugnad_scale_up(mgr, my_cpu);
 	}
 
 	local_irq_restore(flags);
@@ -920,7 +920,7 @@ static int handle_poll_event(struct wait_queue_entry *wq_entry, unsigned mode,
 	return 0;
 }
 
-static void kairos_poll_init(struct file *file, wait_queue_head_t *whead, poll_table *pt)
+static void dugnad_poll_init(struct file *file, wait_queue_head_t *whead, poll_table *pt)
 {
 	struct event_anchor *anchor = container_of(pt, struct event_anchor, pt);
 	init_waitqueue_func_entry(&anchor->wait, handle_poll_event);
@@ -960,7 +960,7 @@ static void put_buffer(void *base, size_t len)
 	struct event_buffer *buf = kmem_cache_alloc(buffer_cache, GFP_KERNEL);
 
 	if (!buf) {
-		pr_warn_once("kairos: could not return a read buffer to the worker pool\n");
+		pr_warn_once("dugnad: could not return a read buffer to the worker pool\n");
 		return;
 	}
 	INIT_LIST_HEAD(&buf->anchor);
@@ -1010,7 +1010,7 @@ static int sock_send_one(struct sock *sk, enum fd_io_kind kind, void *base, size
 
 static void try_read(struct event_anchor *anchor)
 {
-	struct kairos_event *evt = &anchor->event;
+	struct dugnad_event *evt = &anchor->event;
 	struct file *file = anchor->file;
 	struct kiocb kiocb;
 	struct iov_iter iter;
@@ -1065,7 +1065,7 @@ static void try_read(struct event_anchor *anchor)
 
 static void try_write(struct event_anchor *anchor)
 {
-	struct kairos_event *evt = &anchor->event;
+	struct dugnad_event *evt = &anchor->event;
 	struct file *file = anchor->file;
 	struct kiocb kiocb;
 	struct iov_iter iter;
@@ -1107,12 +1107,12 @@ static void try_write(struct event_anchor *anchor)
 	evt->result = cursor;
 }
 
-static void try_accept(struct kairos_event *evt)
+static void try_accept(struct dugnad_event *evt)
 {
 	 evt->result = __sys_accept4(evt->fd, NULL, 0, SOCK_NONBLOCK);
 }
 
-static __poll_t kairos_item_poll(struct event_anchor *anchor, __poll_t events)
+static __poll_t dugnad_item_poll(struct event_anchor *anchor, __poll_t events)
 {
 	struct file *file = anchor->file;
 	poll_table *pt = &anchor->pt;
@@ -1133,11 +1133,11 @@ static __poll_t kairos_item_poll(struct event_anchor *anchor, __poll_t events)
  * concurrent close raced). Drops the anchor's queued ref either way.
  */
 static bool drain_anchor(struct event_manager *mgr, struct event_channel *my_chan,
-			 struct event_anchor *anchor, struct kairos_event *out)
+			 struct event_anchor *anchor, struct dugnad_event *out)
 {
 	anchor_trace(anchor, ANCHOR_TR_DEQUEUE);
 
-	/* Closing: a concurrent KAIROS_CLOSE marked it DEAD -- no I/O, no delivery. */
+	/* Closing: a concurrent DUGNAD_CLOSE marked it DEAD -- no I/O, no delivery. */
 	if (atomic_read(&anchor->state) == ANCHOR_DEAD) {
 		anchor_trace(anchor, ANCHOR_TR_DEAD_SKIP);
 		kref_put(&anchor->refs, anchor_release);
@@ -1145,18 +1145,18 @@ static bool drain_anchor(struct event_manager *mgr, struct event_channel *my_cha
 	}
 
 	switch (anchor->event.type) {
-	case KAIROS_READ:
+	case DUGNAD_READ:
 		try_read(anchor);
 		break;
-	case KAIROS_WRITE:
+	case DUGNAD_WRITE:
 		try_write(anchor);
 		break;
-	case KAIROS_ACCEPT:
+	case DUGNAD_ACCEPT:
 		try_accept(&anchor->event);
 		break;
 	default:
 		/* Unreachable -- only READ/WRITE/ACCEPT are ever posted. Drop it. */
-		WARN_ONCE(1, "kairos: drained anchor with bad type %d\n",
+		WARN_ONCE(1, "dugnad: drained anchor with bad type %d\n",
 			  anchor->event.type);
 		kref_put(&anchor->refs, anchor_release);
 		return false;
@@ -1176,10 +1176,10 @@ static bool drain_anchor(struct event_manager *mgr, struct event_channel *my_cha
 		return true;
 	}
 	WARN_ONCE(atomic_read(&anchor->state) != ANCHOR_DEAD,
-		  "kairos: suppressed non-QUEUED drained event (state %d)\n",
+		  "dugnad: suppressed non-QUEUED drained event (state %d)\n",
 		  atomic_read(&anchor->state));
 	/* The read's buffer would leave the pool with the suppressed event. */
-	if (anchor->event.type == KAIROS_READ && anchor->event.buf) {
+	if (anchor->event.type == DUGNAD_READ && anchor->event.buf) {
 		put_buffer(anchor->event.buf, anchor->event.len);
 		anchor->event.buf = NULL;
 	}
@@ -1253,7 +1253,7 @@ out:
 
 static inline unsigned int anchor_bucket(int fd)
 {
-	return hash_32((u32)fd, KAIROS_ANCHOR_HASH_BITS);
+	return hash_32((u32)fd, DUGNAD_ANCHOR_HASH_BITS);
 }
 
 static void anchor_insert(struct event_manager *mgr, struct event_anchor *anchor)
@@ -1290,7 +1290,7 @@ static struct event_anchor *anchor_lookup(struct event_manager *mgr,
 }
 
 /*
- * Tear down every (fd, *) subscription at KAIROS_CLOSE, before close_fd() drops the
+ * Tear down every (fd, *) subscription at DUGNAD_CLOSE, before close_fd() drops the
  * fd. Under anchor_lock, mark each matching anchor DEAD (this gates
  * handle_poll_event's ARMED->QUEUED claim, so no new event posts, and makes the
  * drain suppress any event already in flight) and unhash it, chaining it onto
@@ -1334,7 +1334,7 @@ static void anchor_free_rcu(struct rcu_head *rcu)
  * Final free, once both refs (subscription + any queued) are gone. The closer
  * (close_fd_anchors / manager teardown) has already removed the anchor from the
  * hash and the wait queue before the last ref could drop, so there is no hash
- * work here. Runs in task context (drain or KAIROS_CLOSE), so
+ * work here. Runs in task context (drain or DUGNAD_CLOSE), so
  * put_mgr()'s possible free_manager() is safe.
  */
 static void anchor_release(struct kref *kref)
@@ -1348,7 +1348,7 @@ static void anchor_release(struct kref *kref)
 	call_rcu(&anchor->rcu, anchor_free_rcu);
 }
 
-static struct event_anchor *build_anchor(struct event_manager *mgr, struct kairos_event *evt)
+static struct event_anchor *build_anchor(struct event_manager *mgr, struct dugnad_event *evt)
 {
 	struct event_anchor *anchor;
 
@@ -1383,13 +1383,13 @@ static struct event_anchor *build_anchor(struct event_manager *mgr, struct kairo
 
 	INIT_LIST_HEAD(&anchor->anchor);
 	INIT_LIST_HEAD(&anchor->wait.entry);
-	anchor->whead = NULL;	/* set by kairos_poll_init; keeps the close guard honest */
+	anchor->whead = NULL;	/* set by dugnad_poll_init; keeps the close guard honest */
 	anchor->mgr = mgr;
 	kref_get(&mgr->ref_count);
 	atomic_set(&anchor->state, ANCHOR_ARMED);
 	/*
 	 * One "subscription" reference: the anchor lives from first subscribe
-	 * until teardown (KAIROS_CLOSE / manager exit, stage 5). Delivery moves it to
+	 * until teardown (DUGNAD_CLOSE / manager exit, stage 5). Delivery moves it to
 	 * IDLE and re-arm back to ARMED -- it is never recycled per event.
 	 */
 	kref_init(&anchor->refs);
@@ -1416,7 +1416,7 @@ static void attach_buffers(uint64_t cnt, struct iovec __user *bufs)
 		/* A NULL base would come back from get_buffer as "pool empty"
 		 * forever; drop it here instead. */
 		if (!buf->iovec.iov_base || !buf->iovec.iov_len) {
-			pr_warn_once("kairos: ignoring NULL/empty read buffer from user\n");
+			pr_warn_once("dugnad: ignoring NULL/empty read buffer from user\n");
 			kmem_cache_free(buffer_cache, buf);
 			continue;
 		}
@@ -1424,7 +1424,7 @@ static void attach_buffers(uint64_t cnt, struct iovec __user *bufs)
 	}
 }
 
-static int attach_poll(struct event_manager *mgr, struct kairos_event *evt, __poll_t rdw)
+static int attach_poll(struct event_manager *mgr, struct dugnad_event *evt, __poll_t rdw)
 {
 	struct event_anchor *anchor;
 
@@ -1468,8 +1468,8 @@ static int attach_poll(struct event_manager *mgr, struct kairos_event *evt, __po
 	if (!anchor)
 		return -ENOMEM;
 
-	init_poll_funcptr(&anchor->pt, kairos_poll_init);
-	if (kairos_item_poll(anchor, rdw | EPOLLERR | EPOLLHUP | EPOLLPRI)) {
+	init_poll_funcptr(&anchor->pt, dugnad_poll_init);
+	if (dugnad_item_poll(anchor, rdw | EPOLLERR | EPOLLHUP | EPOLLPRI)) {
 		/* Stays on the wait queue (persistent); the claim gates posting. */
 		if (anchor_claim(anchor))
 			post_event(anchor);
@@ -1479,14 +1479,14 @@ static int attach_poll(struct event_manager *mgr, struct kairos_event *evt, __po
 }
 
 /*
- * Two phases: arm every input (attach_poll/attach_buffers/KAIROS_CLOSE), then
+ * Two phases: arm every input (attach_poll/attach_buffers/DUGNAD_CLOSE), then
  * drain up to out_cnt completions. The drain loop (`again:`) can re-enter
  * itself via busy-poll or worker_sleep when nothing is ready yet, so it
  * only returns once it has output, has slept, or the caller asked for
  * nothing (out_cnt == 0).
  */
-static int do_kairos_submit(struct event_manager *mgr, int in_cnt,
-		struct kairos_event **in, int out_cnt, struct kairos_event *out)
+static int do_dugnad_submit(struct event_manager *mgr, int in_cnt,
+		struct dugnad_event **in, int out_cnt, struct dugnad_event *out)
 {
 	unsigned int out_idx = 0;
 	int ret = 0;
@@ -1505,12 +1505,12 @@ static int do_kairos_submit(struct event_manager *mgr, int in_cnt,
 	for (int i = 0; i < in_cnt; i++) {
 		ret = 0;
 		switch (in[i]->type) {
-		case KAIROS_VEC:
+		case DUGNAD_VEC:
 			attach_buffers(in[i]->len, (struct iovec*)in[i]->buf);
 			break;
 
-		case KAIROS_ACCEPT:
-		case KAIROS_READ:
+		case DUGNAD_ACCEPT:
+		case DUGNAD_READ:
 			/* Remember the first readable fd so the pre-sleep poll below
 			 * knows which RX queue we're waiting on. */
 			if (presleep_fd < 0)
@@ -1518,11 +1518,11 @@ static int do_kairos_submit(struct event_manager *mgr, int in_cnt,
 			ret = attach_poll(mgr, in[i], EPOLLIN | POLLRDNORM);
 			break;
 
-		case KAIROS_WRITE:
+		case DUGNAD_WRITE:
 			ret = attach_poll(mgr, in[i], EPOLLOUT | POLLWRNORM);
 			break;
 
-		case KAIROS_CLOSE:
+		case DUGNAD_CLOSE:
 			close_fd_anchors(mgr, in[i]->fd);
 			ret = close_fd(in[i]->fd);
 			break;
@@ -1661,8 +1661,8 @@ static void free_manager(struct event_manager *mgr)
 
 	kfree(mgr->domain_hint);
 	kfree(mgr->anchor_hash);
-	kairos_mgr_debugfs_del(mgr);	/* blocks readers before freeing stats */
-	kairos_stats_free(mgr);
+	dugnad_mgr_debugfs_del(mgr);	/* blocks readers before freeing stats */
+	dugnad_stats_free(mgr);
 	kfree(mgr);
 }
 
@@ -1673,9 +1673,9 @@ static void free_manager_kref(struct kref *kref)
 }
 
 /*
- * Manager teardown. Runs from the kairos fd's .release, so no new kairos_submit
+ * Manager teardown. Runs from the dugnad fd's .release, so no new dugnad_submit
  * can start and -- because the syscall holds the fd across its whole run -- none
- * is mid-drain. Reclaims every anchor the app never KAIROS_CLOSE'd, plus any event
+ * is mid-drain. Reclaims every anchor the app never DUGNAD_CLOSE'd, plus any event
  * still queued on a channel that no worker drained. Each anchor holds a mgr ref
  * (build_anchor), so this MUST precede the base-ref put below: free_manager
  * cannot run until these releases drop the last anchor's mgr ref.
@@ -1694,7 +1694,7 @@ static void teardown_anchors(struct event_manager *mgr)
 	HLIST_HEAD(dying);
 
 	spin_lock_irqsave(&mgr->anchor_lock, flags);
-	for (unsigned int b = 0; b < KAIROS_ANCHOR_HASH_SZ; b++) {
+	for (unsigned int b = 0; b < DUGNAD_ANCHOR_HASH_SZ; b++) {
 		hlist_for_each_entry_safe(a, tmp, &mgr->anchor_hash[b], hash_node) {
 			atomic_set(&a->state, ANCHOR_DEAD);
 			hlist_del_rcu(&a->hash_node);
@@ -1729,7 +1729,7 @@ static void teardown_anchors(struct event_manager *mgr)
 	}
 }
 
-static int kairos_tear_down(struct inode *inode, struct file *file)
+static int dugnad_tear_down(struct inode *inode, struct file *file)
 {
 	struct event_manager *mgr = file->private_data;
 	if (mgr) {
@@ -1739,17 +1739,17 @@ static int kairos_tear_down(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static const struct file_operations kairos_fops = {
-	.release		= kairos_tear_down,
+static const struct file_operations dugnad_fops = {
+	.release		= dugnad_tear_down,
 	.llseek			= noop_llseek,
 };
 
-static inline int is_file_kairos(struct file *f)
+static inline int is_file_dugnad(struct file *f)
 {
-	return f->f_op == &kairos_fops;
+	return f->f_op == &dugnad_fops;
 }
 
-static inline void clean_kitems(int count, struct kairos_event **kitems)
+static inline void clean_kitems(int count, struct dugnad_event **kitems)
 {
 	for (int j = 0; j < count; j++) {
 		kmem_cache_free(event_cache, kitems[j]);
@@ -1775,17 +1775,17 @@ static struct event_channel *create_channel(int cpu)
 	return ret;
 }
 
-SYSCALL_DEFINE5(kairos_submit, int, upfd, int, in_cnt, struct kairos_event __user *, in,
-		int, out_cnt, struct kairos_event __user *, output)
+SYSCALL_DEFINE5(dugnad_submit, int, upfd, int, in_cnt, struct dugnad_event __user *, in,
+		int, out_cnt, struct dugnad_event __user *, output)
 {
 	struct event_manager *mgr = NULL;
-	struct kairos_event **kitems = NULL;
-	struct kairos_event *koutput = NULL;
+	struct dugnad_event **kitems = NULL;
+	struct dugnad_event *koutput = NULL;
 	int ret = -EINVAL;
 	int cnt;
 	struct worker_context *ctx;
 	unsigned long flags;
-	u64 t0 = kairos_submit_time_start();
+	u64 t0 = dugnad_submit_time_start();
 
 	if (in == NULL && in_cnt > 0)
 		goto out;
@@ -1797,15 +1797,15 @@ SYSCALL_DEFINE5(kairos_submit, int, upfd, int, in_cnt, struct kairos_event __use
 	if (fd_empty(f))
 		goto out;
 
-	if (!is_file_kairos(fd_file(f)))
+	if (!is_file_dugnad(fd_file(f)))
 		goto out;
 
 	ret = -ENOMEM;
 
-	kitems = kzalloc(sizeof(struct kairos_event *) * in_cnt, GFP_KERNEL);
+	kitems = kzalloc(sizeof(struct dugnad_event *) * in_cnt, GFP_KERNEL);
 	if (!kitems)
 		goto out;
-	koutput = kzalloc(sizeof(struct kairos_event) * out_cnt, GFP_KERNEL);
+	koutput = kzalloc(sizeof(struct dugnad_event) * out_cnt, GFP_KERNEL);
 	if (!koutput)
 		goto out_free;
 
@@ -1842,7 +1842,7 @@ SYSCALL_DEFINE5(kairos_submit, int, upfd, int, in_cnt, struct kairos_event __use
 	}
 
 	for (int i = 0; i < in_cnt; i++) {
-		struct kairos_event *item = kmem_cache_zalloc(event_cache, GFP_KERNEL);
+		struct dugnad_event *item = kmem_cache_zalloc(event_cache, GFP_KERNEL);
 		if (!item) {
 			clean_kitems(i, kitems);
 			goto out_free;
@@ -1857,15 +1857,15 @@ SYSCALL_DEFINE5(kairos_submit, int, upfd, int, in_cnt, struct kairos_event __use
 			goto out_free;
 		}
 
-		if (item->fd < 0 && item->type != KAIROS_VEC) {
+		if (item->fd < 0 && item->type != DUGNAD_VEC) {
 			pr_err("Corrupted submission at %d of %d, bad fd(%d)\n", i, in_cnt, item->fd);
 			clean_kitems(i + 1, kitems);
 			ret = -EINVAL;
 			goto out_free;
 		}
 
-		/* KAIROS_VEC and KAIROS_CLOSE don't need a continuation. */
-		if (item->work_fn == NULL && !(item->type == KAIROS_VEC || item->type == KAIROS_CLOSE)) {
+		/* DUGNAD_VEC and DUGNAD_CLOSE don't need a continuation. */
+		if (item->work_fn == NULL && !(item->type == DUGNAD_VEC || item->type == DUGNAD_CLOSE)) {
 			pr_err("Corrupted submission at %d of %d, missing continuation\n", i, in_cnt);
 			clean_kitems(i + 1, kitems);
 			ret = -EINVAL;
@@ -1873,10 +1873,10 @@ SYSCALL_DEFINE5(kairos_submit, int, upfd, int, in_cnt, struct kairos_event __use
 		}
 	}
 
-	cnt = do_kairos_submit(mgr, in_cnt, kitems, out_cnt, koutput);
+	cnt = do_dugnad_submit(mgr, in_cnt, kitems, out_cnt, koutput);
 
 	for (int i = 0; i < out_cnt && i < cnt; i++) {
-		if (copy_to_user(&output[i], &koutput[i], sizeof(struct kairos_event))) {
+		if (copy_to_user(&output[i], &koutput[i], sizeof(struct dugnad_event))) {
 			ret = -EFAULT;
 			goto out_clean;
 		}
@@ -1891,7 +1891,7 @@ out_free:
 	kfree(kitems);
 	kfree(koutput);
 out:
-	kairos_submit_time_end(t0);
+	dugnad_submit_time_end(t0);
 	return ret;
 }
 
@@ -1904,26 +1904,26 @@ static struct event_manager *create_manager(void)
 	if (!mgr)
 		return mgr;
 
-	mgr->anchor_hash = kcalloc(KAIROS_ANCHOR_HASH_SZ, sizeof(struct hlist_head),
+	mgr->anchor_hash = kcalloc(DUGNAD_ANCHOR_HASH_SZ, sizeof(struct hlist_head),
 				   GFP_KERNEL);
 	if (!mgr->anchor_hash)
 		goto out_free;
 	spin_lock_init(&mgr->anchor_lock);
 
-	if (!kairos_stats_alloc(mgr))
+	if (!dugnad_stats_alloc(mgr))
 		goto out_free;
 
 	/* Build the cpu->domain map once (topology is up by now), then a
 	 * per-domain hint cpumask for this manager. */
 	scoped_guard(spinlock_irqsave, &core_pool.lock)
-		kairos_build_domains();
-	mgr->domain_hint = kcalloc(kairos_nr_domains, sizeof(struct cpumask),
+		dugnad_build_domains();
+	mgr->domain_hint = kcalloc(dugnad_nr_domains, sizeof(struct cpumask),
 				   GFP_KERNEL);
 	if (!mgr->domain_hint)
 		goto out_free;
 
 	/* Every online cpu gets its channel up front, NUMA-local, instead of
-	 * on that cpu's first kairos_submit() -- lazy per-thread creation left
+	 * on that cpu's first dugnad_submit() -- lazy per-thread creation left
 	 * a window where a cpu could be claimed as owned/guaranteed (acquire_core
 	 * only touches core_pool/masks) before its own worker had ever run,
 	 * leaving mgr->channels[cpu] NULL for a target post_event() could still
@@ -1935,8 +1935,8 @@ static struct event_manager *create_manager(void)
 	}
 
 	kref_init(&mgr->ref_count);
-	mgr->id = atomic_inc_return(&kairos_mgr_ids);
-	kairos_mgr_debugfs_add(mgr);
+	mgr->id = atomic_inc_return(&dugnad_mgr_ids);
+	dugnad_mgr_debugfs_add(mgr);
 
 	return mgr;
 
@@ -1946,12 +1946,12 @@ out_free:
 	}
 	kfree(mgr->domain_hint);
 	kfree(mgr->anchor_hash);
-	kairos_stats_free(mgr);
+	dugnad_stats_free(mgr);
 	kfree(mgr);
 	return NULL;
 }
 
-SYSCALL_DEFINE2(kairos_create, size_t, batch_sz, int, flags)
+SYSCALL_DEFINE2(dugnad_create, size_t, batch_sz, int, flags)
 {
 	int fd, error = 0;
 	struct event_manager *mgr;
@@ -1972,7 +1972,7 @@ SYSCALL_DEFINE2(kairos_create, size_t, batch_sz, int, flags)
 		goto out_free;
 	}
 
-	file = anon_inode_getfile("[kairos]", &kairos_fops, mgr,
+	file = anon_inode_getfile("[dugnad]", &dugnad_fops, mgr,
 			O_RDWR | (flags & O_CLOEXEC));
 	if (IS_ERR(file)) {
 		error = PTR_ERR(file);
@@ -1993,8 +1993,8 @@ out_free:
 	return error;
 }
 
-/* debugfs: /sys/kernel/debug/kairos/owners */
-static int kairos_owners_show(struct seq_file *s, void *v)
+/* debugfs: /sys/kernel/debug/dugnad/owners */
+static int dugnad_owners_show(struct seq_file *s, void *v)
 {
 	unsigned long flags;
 	int cpu;
@@ -2015,9 +2015,9 @@ static int kairos_owners_show(struct seq_file *s, void *v)
 	spin_unlock_irqrestore(&core_pool.lock, flags);
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(kairos_owners);
+DEFINE_SHOW_ATTRIBUTE(dugnad_owners);
 
-#ifdef CONFIG_KAIROS_ANCHOR_STATS
+#ifdef CONFIG_DUGNAD_ANCHOR_STATS
 static const char *anchor_state_name(int st)
 {
 	switch (st) {
@@ -2031,11 +2031,11 @@ static const char *anchor_state_name(int st)
 
 /*
  * Print a's own lifecycle ring (see anchor_trace()), oldest first, indented
- * under its state line in /sys/kernel/debug/kairos/anchors. Called under
+ * under its state line in /sys/kernel/debug/dugnad/anchors. Called under
  * mgr->anchor_lock; a torn read of one entry is acceptable for a debug dump.
- * Real body only when CONFIG_KAIROS_STATS is enabled.
+ * Real body only when CONFIG_DUGNAD_STATS is enabled.
  */
-#ifdef CONFIG_KAIROS_STATS
+#ifdef CONFIG_DUGNAD_STATS
 static const char *anchor_trace_ev_name(int ev)
 {
 	static const char *names[] = {
@@ -2069,17 +2069,17 @@ static inline void anchor_trace_dump(struct seq_file *s, struct event_anchor *a)
 #endif
 
 /*
- * debugfs: /sys/kernel/debug/kairos/anchors -- every live (fd,type) subscription
+ * debugfs: /sys/kernel/debug/dugnad/anchors -- every live (fd,type) subscription
  * and its state, for diagnosing stranded connections. Ungated (works without
- * CONFIG_KAIROS_STATS). Managers are discovered via the cores they own, so a
+ * CONFIG_DUGNAD_STATS). Managers are discovered via the cores they own, so a
  * manager owning no core is not listed; the fixed snapshot cap keeps this off a
  * NR_CPUS-sized stack array. The anchor_lock walk below runs with IRQs off and
  * can be long under many connections -- acceptable for a debug read.
  */
-#define KAIROS_ANCHORS_MGR_CAP 32
-static int kairos_anchors_show(struct seq_file *s, void *v)
+#define DUGNAD_ANCHORS_MGR_CAP 32
+static int dugnad_anchors_show(struct seq_file *s, void *v)
 {
-	struct event_manager *seen[KAIROS_ANCHORS_MGR_CAP];
+	struct event_manager *seen[DUGNAD_ANCHORS_MGR_CAP];
 	int nseen = 0;
 	unsigned long flags;
 	int cpu, i;
@@ -2096,7 +2096,7 @@ static int kairos_anchors_show(struct seq_file *s, void *v)
 				dup = true;
 				break;
 			}
-		if (!dup && nseen < KAIROS_ANCHORS_MGR_CAP)
+		if (!dup && nseen < DUGNAD_ANCHORS_MGR_CAP)
 			seen[nseen++] = mgr;
 	}
 	spin_unlock_irqrestore(&core_pool.lock, flags);
@@ -2108,7 +2108,7 @@ static int kairos_anchors_show(struct seq_file *s, void *v)
 
 		seq_printf(s, "mgr %d:\n", mgr->id);
 		spin_lock_irqsave(&mgr->anchor_lock, flags);
-		for (b = 0; b < KAIROS_ANCHOR_HASH_SZ; b++)
+		for (b = 0; b < DUGNAD_ANCHOR_HASH_SZ; b++)
 			hlist_for_each_entry(a, &mgr->anchor_hash[b], hash_node) {
 				seq_printf(s, "  fd %d type %d state %s wq %c\n",
 					   a->event.fd, a->event.type,
@@ -2122,67 +2122,67 @@ static int kairos_anchors_show(struct seq_file *s, void *v)
 	}
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(kairos_anchors);
+DEFINE_SHOW_ATTRIBUTE(dugnad_anchors);
 
-static void kairos_anchors_debugfs_init(struct dentry *parent)
+static void dugnad_anchors_debugfs_init(struct dentry *parent)
 {
-	debugfs_create_file("anchors", 0444, parent, NULL, &kairos_anchors_fops);
+	debugfs_create_file("anchors", 0444, parent, NULL, &dugnad_anchors_fops);
 }
 #else
-static void kairos_anchors_debugfs_init(struct dentry *parent) { }
-#endif /* CONFIG_KAIROS_ANCHOR_STATS */
+static void dugnad_anchors_debugfs_init(struct dentry *parent) { }
+#endif /* CONFIG_DUGNAD_ANCHOR_STATS */
 
-#ifdef CONFIG_KAIROS_STATS
-/* debugfs: /sys/kernel/debug/kairos/submit_ns -- whole-syscall kairos_submit()
+#ifdef CONFIG_DUGNAD_STATS
+/* debugfs: /sys/kernel/debug/dugnad/submit_ns -- whole-syscall dugnad_submit()
  * time histogram.  Read dumps "upper_ns count" log2 buckets; any write resets. */
-static int kairos_submit_show(struct seq_file *s, void *v)
+static int dugnad_submit_show(struct seq_file *s, void *v)
 {
-	u64 sum[KAIROS_SUBMIT_BUCKETS] = {0};
+	u64 sum[DUGNAD_SUBMIT_BUCKETS] = {0};
 	int cpu, b;
 
 	for_each_possible_cpu(cpu)
-		for (b = 0; b < KAIROS_SUBMIT_BUCKETS; b++)
-			sum[b] += kairos_submit_hist[cpu][b];
-	for (b = 0; b < KAIROS_SUBMIT_BUCKETS; b++)
+		for (b = 0; b < DUGNAD_SUBMIT_BUCKETS; b++)
+			sum[b] += dugnad_submit_hist[cpu][b];
+	for (b = 0; b < DUGNAD_SUBMIT_BUCKETS; b++)
 		if (sum[b])
 			seq_printf(s, "%llu %llu\n", 1ULL << (b + 1), sum[b]);
 	return 0;
 }
 
-static int kairos_submit_open(struct inode *inode, struct file *file)
+static int dugnad_submit_open(struct inode *inode, struct file *file)
 {
-	return single_open(file, kairos_submit_show, NULL);
+	return single_open(file, dugnad_submit_show, NULL);
 }
 
-static ssize_t kairos_submit_write(struct file *file, const char __user *ubuf,
+static ssize_t dugnad_submit_write(struct file *file, const char __user *ubuf,
 				   size_t len, loff_t *off)
 {
-	memset(kairos_submit_hist, 0, sizeof(kairos_submit_hist));
+	memset(dugnad_submit_hist, 0, sizeof(dugnad_submit_hist));
 	return len;
 }
 
-static const struct file_operations kairos_submit_fops = {
+static const struct file_operations dugnad_submit_fops = {
 	.owner		= THIS_MODULE,
-	.open		= kairos_submit_open,
+	.open		= dugnad_submit_open,
 	.read		= seq_read,
 	.llseek		= seq_lseek,
 	.release	= single_release,
-	.write		= kairos_submit_write,
+	.write		= dugnad_submit_write,
 };
 
 /*
- * debugfs: /sys/kernel/debug/kairos/managers/<id> -- per-cpu pull-model
+ * debugfs: /sys/kernel/debug/dugnad/managers/<id> -- per-cpu pull-model
  * counters plus the completion-dwell histogram. Read prints one counters row
  * per cpu followed by that cpu's non-empty dwell buckets (upper-bound ns,
  * count); any write zeroes every cpu's stats so a sweep brackets a run.
  */
-static int kairos_mgr_show(struct seq_file *s, void *v)
+static int dugnad_mgr_show(struct seq_file *s, void *v)
 {
 	struct event_manager *mgr = s->private;
 	int cpu, b;
 
 	for_each_possible_cpu(cpu) {
-		struct kairos_stats *st = per_cpu_ptr(mgr->stats, cpu);
+		struct dugnad_stats *st = per_cpu_ptr(mgr->stats, cpu);
 
 		seq_printf(s,
 			   "cpu %d hunts_attempted %llu hunts_succeeded %llu stolen_events %llu seals %llu scale_up_woke %llu scale_up_nocore %llu local_wakes %llu worker_sleeps %llu backstop_hits %llu jitter_steals %llu idle_steals %llu\n",
@@ -2190,11 +2190,11 @@ static int kairos_mgr_show(struct seq_file *s, void *v)
 			   st->stolen_events, st->seals, st->scale_up_woke,
 			   st->scale_up_nocore, st->local_wakes, st->worker_sleeps,
 			   st->backstop_hits, st->jitter_steals, st->idle_steals);
-		for (b = 0; b < KAIROS_DWELL_BUCKETS; b++)
+		for (b = 0; b < DUGNAD_DWELL_BUCKETS; b++)
 			if (st->dwell[b])
 				seq_printf(s, "cpu %d dwell_ns %llu %llu\n",
 					   cpu, 1ULL << (b + 1), st->dwell[b]);
-		for (b = 0; b < KAIROS_DWELL_BUCKETS; b++)
+		for (b = 0; b < DUGNAD_DWELL_BUCKETS; b++)
 			if (st->sleep[b])
 				seq_printf(s, "cpu %d sleep_ns %llu %llu\n",
 					   cpu, 1ULL << (b + 1), st->sleep[b]);
@@ -2202,60 +2202,60 @@ static int kairos_mgr_show(struct seq_file *s, void *v)
 	return 0;
 }
 
-static int kairos_mgr_open(struct inode *inode, struct file *file)
+static int dugnad_mgr_open(struct inode *inode, struct file *file)
 {
-	return single_open(file, kairos_mgr_show, inode->i_private);
+	return single_open(file, dugnad_mgr_show, inode->i_private);
 }
 
-static ssize_t kairos_mgr_write(struct file *file, const char __user *ubuf,
+static ssize_t dugnad_mgr_write(struct file *file, const char __user *ubuf,
 				size_t len, loff_t *off)
 {
 	struct event_manager *mgr = ((struct seq_file *)file->private_data)->private;
 	int cpu;
 
 	for_each_possible_cpu(cpu)
-		memset(per_cpu_ptr(mgr->stats, cpu), 0, sizeof(struct kairos_stats));
+		memset(per_cpu_ptr(mgr->stats, cpu), 0, sizeof(struct dugnad_stats));
 	return len;
 }
 
-static const struct file_operations kairos_mgr_fops = {
+static const struct file_operations dugnad_mgr_fops = {
 	.owner		= THIS_MODULE,
-	.open		= kairos_mgr_open,
+	.open		= dugnad_mgr_open,
 	.read		= seq_read,
 	.llseek		= seq_lseek,
 	.release	= single_release,
-	.write		= kairos_mgr_write,
+	.write		= dugnad_mgr_write,
 };
 
-static void kairos_mgr_debugfs_add(struct event_manager *mgr)
+static void dugnad_mgr_debugfs_add(struct event_manager *mgr)
 {
 	char name[16];
 
-	if (!kairos_mgr_dbg_dir)
+	if (!dugnad_mgr_dbg_dir)
 		return;
 	snprintf(name, sizeof(name), "%d", mgr->id);
-	mgr->dbg = debugfs_create_file(name, 0644, kairos_mgr_dbg_dir, mgr,
-				       &kairos_mgr_fops);
+	mgr->dbg = debugfs_create_file(name, 0644, dugnad_mgr_dbg_dir, mgr,
+				       &dugnad_mgr_fops);
 }
 
-static void kairos_mgr_debugfs_del(struct event_manager *mgr)
+static void dugnad_mgr_debugfs_del(struct event_manager *mgr)
 {
 	debugfs_remove(mgr->dbg);	/* blocks on active readers; safe before kfree */
 	mgr->dbg = NULL;
 }
 
-static void kairos_stats_debugfs_init(struct dentry *parent)
+static void dugnad_stats_debugfs_init(struct dentry *parent)
 {
-	debugfs_create_file("submit_ns", 0644, parent, NULL, &kairos_submit_fops);
-	kairos_mgr_dbg_dir = debugfs_create_dir("managers", parent);
+	debugfs_create_file("submit_ns", 0644, parent, NULL, &dugnad_submit_fops);
+	dugnad_mgr_dbg_dir = debugfs_create_dir("managers", parent);
 }
 #else
-static void kairos_mgr_debugfs_add(struct event_manager *mgr) { }
-static void kairos_mgr_debugfs_del(struct event_manager *mgr) { }
-static void kairos_stats_debugfs_init(struct dentry *parent) { }
-#endif /* CONFIG_KAIROS_STATS */
+static void dugnad_mgr_debugfs_add(struct event_manager *mgr) { }
+static void dugnad_mgr_debugfs_del(struct event_manager *mgr) { }
+static void dugnad_stats_debugfs_init(struct dentry *parent) { }
+#endif /* CONFIG_DUGNAD_STATS */
 
-static int __init kairos_init(void)
+static int __init dugnad_init(void)
 {
 	int cpu;
 
@@ -2265,28 +2265,28 @@ static int __init kairos_init(void)
 	for_each_online_cpu(cpu)
 		cpumask_set_cpu(cpu, &core_pool.free_mask);
 
-	kairos_debugfs_dir = debugfs_create_dir("kairos", NULL);
-	debugfs_create_file("owners", 0444, kairos_debugfs_dir, NULL,
-			    &kairos_owners_fops);
-	kairos_anchors_debugfs_init(kairos_debugfs_dir);
-	kairos_stats_debugfs_init(kairos_debugfs_dir);
+	dugnad_debugfs_dir = debugfs_create_dir("dugnad", NULL);
+	debugfs_create_file("owners", 0444, dugnad_debugfs_dir, NULL,
+			    &dugnad_owners_fops);
+	dugnad_anchors_debugfs_init(dugnad_debugfs_dir);
+	dugnad_stats_debugfs_init(dugnad_debugfs_dir);
 
-	event_cache = kmem_cache_create("kairos_event", sizeof(struct kairos_event),
+	event_cache = kmem_cache_create("dugnad_event", sizeof(struct dugnad_event),
 			0, SLAB_HWCACHE_ALIGN|SLAB_PANIC|SLAB_ACCOUNT, NULL);
 	if (!event_cache)
 		return -ENOMEM;
 
-	anchor_cache = kmem_cache_create("kairos_anchor", sizeof(struct event_anchor),
+	anchor_cache = kmem_cache_create("dugnad_anchor", sizeof(struct event_anchor),
 			0, SLAB_HWCACHE_ALIGN|SLAB_PANIC|SLAB_ACCOUNT, NULL);
 	if (!anchor_cache)
 		return -ENOMEM;
 
-	batch_cache = kmem_cache_create("kairos_batch", sizeof(struct event_batch),
+	batch_cache = kmem_cache_create("dugnad_batch", sizeof(struct event_batch),
 			0, SLAB_HWCACHE_ALIGN|SLAB_PANIC|SLAB_ACCOUNT, NULL);
 	if (!batch_cache)
 		return -ENOMEM;
 
-	buffer_cache = kmem_cache_create("kairos_buffer", sizeof(struct event_buffer),
+	buffer_cache = kmem_cache_create("dugnad_buffer", sizeof(struct event_buffer),
 			0, SLAB_HWCACHE_ALIGN|SLAB_PANIC|SLAB_ACCOUNT, NULL);
 	if (!buffer_cache)
 		return -ENOMEM;
@@ -2294,4 +2294,4 @@ static int __init kairos_init(void)
 	return 0;
 }
 
-__initcall(kairos_init);
+__initcall(dugnad_init);
